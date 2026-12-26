@@ -5,6 +5,7 @@
 #include <openssl/evp.h>
 
 #include <boost/process.hpp>
+#include <xyz/openbmc_project/Dump/Create/common.hpp>
 #include <xyz/openbmc_project/Logging/Create/server.hpp>
 #include <xyz/openbmc_project/Logging/Entry/server.hpp>
 
@@ -198,10 +199,30 @@ struct ScriptRunner
             dumpId, std::make_unique<sdbusplus::bus::match::match>(
                         *conn, matchRule.c_str(), std::move(propcallback)));
     }
-    net::awaitable<void> startDump(const std::string& id)
+    /**
+     * @brief Creates a BMC dump, optionally linked to an event log.
+     *
+     * @param id The script id the dump is created for.
+     * @param logEntryPath D-Bus object path of the associated log entry (e.g.
+     * /xyz/openbmc_project/logging/entry/5). When not empty it is passed as
+     * FilePath to CreateDump so dreport can collect the elog details inside
+     * the dump.
+     */
+    net::awaitable<void> startDump(const std::string& id,
+                                   const std::string& logEntryPath = {})
     {
+        using DumpIntr = sdbusplus::common::xyz::openbmc_project::dump::Create;
+        using CreateParameters = DumpIntr::CreateParameters;
         using paramtype = std::vector<
             std::pair<std::string, std::variant<std::string, uint64_t>>>;
+        paramtype params;
+        if (!logEntryPath.empty())
+        {
+            params.emplace_back(
+                DumpIntr::convertCreateParametersToString(
+                    CreateParameters::FilePath),
+                logEntryPath);
+        }
         std::string dumpId;
         int i = 0;
         while (i++ < 3)
@@ -210,7 +231,7 @@ struct ScriptRunner
                 sdbusplus::message::object_path>(
                 *conn, "xyz.openbmc_project.Dump.Manager",
                 "/xyz/openbmc_project/dump/bmc",
-                "xyz.openbmc_project.Dump.Create", "CreateDump", paramtype());
+                "xyz.openbmc_project.Dump.Create", "CreateDump", params);
 
             if (!ec)
             {
@@ -228,8 +249,14 @@ struct ScriptRunner
         monitorDumpProgress(id, dumpId);
     }
 
-    net::awaitable<void> createInfoLog(const std::string& info,
-                                       const std::string& data)
+    /**
+     * @brief Creates an informational log entry.
+     *
+     * @return The D-Bus object path of the created log entry, or an empty
+     * string on failure.
+     */
+    net::awaitable<std::string> createInfoLog(const std::string& info,
+                                              const std::string& data)
     {
         std::map<std::string, std::string> additionalData;
         additionalData.emplace("_PID", std::to_string(getpid()));
@@ -238,15 +265,16 @@ struct ScriptRunner
             sdbusplus::xyz::openbmc_project::Logging::server::convertForMessage(
                 sdbusplus::xyz::openbmc_project::Logging::server::Entry::Level::
                     Informational);
-        auto [ec, msg] =
-            co_await awaitable_dbus_method_call<sdbusplus::message_t>(
-                *conn, LOGGING_SVC, LOGGING_PATH, LOGGING_CREATE_INTF, "Create",
-                info, level, additionalData);
+        auto [ec, entryPath] = co_await awaitable_dbus_method_call<
+            sdbusplus::message::object_path>(
+            *conn, LOGGING_SVC, LOGGING_PATH, LOGGING_CREATE_INTF, "Create",
+            info, level, additionalData);
         if (ec)
         {
             LOG_ERROR("Failed to create pel log: {}", ec.message());
-            co_return;
+            co_return std::string{};
         }
+        co_return entryPath.str;
     }
     /**
      * @brief Executes a script asynchronously using bash and handles its
@@ -274,6 +302,7 @@ struct ScriptRunner
         {
             co_await createInfoLog("xyz.openbmc_project.acfshell.Started",
                                    filename);
+            std::string logEntryPath;
 
             bp::async_pipe ap(io_context);
             bp::async_pipe ep(io_context);
@@ -300,19 +329,19 @@ struct ScriptRunner
                            "Script execution cancelled, exited with code {}",
                            c.exit_code())
                     << std::endl;
-                co_await createInfoLog("xyz.openbmc_project.acfshell.Cancelled",
-                                       hash);
+                logEntryPath = co_await createInfoLog(
+                    "xyz.openbmc_project.acfshell.Cancelled", hash);
             }
             else
             {
-                co_await createInfoLog("xyz.openbmc_project.acfshell.Completed",
-                                       hash);
+                logEntryPath = co_await createInfoLog(
+                    "xyz.openbmc_project.acfshell.Completed", hash);
             }
             ofs.close();
             if (dumpNeeded)
             {
                 LOG_INFO("Dump needed for script {}, starting dump", hash);
-                co_await startDump(hash);
+                co_await startDump(hash, logEntryPath);
             }
             else
             {
